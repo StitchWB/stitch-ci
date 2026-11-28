@@ -19,6 +19,9 @@ on:
       version:
         description: "Plugin version (semver)"
         required: true
+      providers:
+        description: "Comma-separated provider ids to limit the run (empty = all publishable)"
+        required: false
 
 concurrency:
   group: provider-plugins-publish
@@ -71,11 +74,21 @@ jobs:
           matrix = proc.stdout.strip()
           import json
           ids = json.loads(matrix).get("provider", [])
+          # Optional providers input limits the run (cheap single-provider
+          # re-dispatch for debugging).  Unknown ids fail loudly.
+          only = [p.strip() for p in "${{ github.event.inputs.providers }}".split(",") if p.strip()]
+          if only:
+              unknown = [p for p in only if p not in ids]
+              if unknown:
+                  print(f"FATAL: unknown/non-publishable provider ids: {unknown}")
+                  sys.exit(1)
+              ids = [p for p in ids if p in only]
+              matrix = json.dumps({"provider": ids})
           # Empty matrix means the scan found nothing — broken submodule
           # checkout or every channel turned off.  Failing loudly here keeps
           # this pipeline from silently publishing zero artifacts the way the
           # old drift-gate silently needs-blocked it forever.
-          if len(ids) < 20:
+          if not only and len(ids) < 20:
               print(f"FATAL: only {len(ids)} publishable providers (expected ~34)")
               sys.exit(1)
           print(f"provider matrix: {matrix}")
@@ -198,6 +211,10 @@ jobs:
                   )
               except httpx.HTTPStatusError as exc:
                   if exc.response.status_code != 409:
+                      print(
+                          f"::error::publish rejected "
+                          f"{exc.response.status_code}: {exc.response.text}"
+                      )
                       raise
                   print(
                       f"::warning::{provider_id} [{platform}] "
