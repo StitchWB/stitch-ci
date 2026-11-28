@@ -1,5 +1,12 @@
 name: Publish compiled provider plugins
 
+# DORMANT: the stitch-build encrypted path is currently inactive —
+# ARTIFACT_PRIVATE_KEY is not configured and the canonical publish path is
+# publish-provider-plugins.yml (Nuitka on this farm, matrix derived from
+# provider manifests).  The matrix below mirrors stitch-build's own build
+# list, NOT publishable_providers(); keep them in sync if this path is
+# revived.
+#
 # Farm port of the hub's publish-compiled-plugins.yml (hub Actions are
 # disabled; this public CI farm is the only CI/CD control plane). Consumes
 # the ENCRYPTED compiled plugins produced by the PUBLIC stitch-build repo
