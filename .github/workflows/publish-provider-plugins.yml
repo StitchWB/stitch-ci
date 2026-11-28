@@ -69,6 +69,15 @@ jobs:
               print(proc.stderr)
               sys.exit(1)
           matrix = proc.stdout.strip()
+          import json
+          ids = json.loads(matrix).get("provider", [])
+          # Empty matrix means the scan found nothing — broken submodule
+          # checkout or every channel turned off.  Failing loudly here keeps
+          # this pipeline from silently publishing zero artifacts the way the
+          # old drift-gate silently needs-blocked it forever.
+          if len(ids) < 20:
+              print(f"FATAL: only {len(ids)} publishable providers (expected ~34)")
+              sys.exit(1)
           print(f"provider matrix: {matrix}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"matrix={matrix}\n")
