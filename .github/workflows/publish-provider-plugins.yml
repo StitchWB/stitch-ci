@@ -12,6 +12,16 @@ name: Publish provider plugins
 # Platform tags MUST match autoreg.plugin.layout.plugin_platform_tag():
 #   windows-latest -> win_x86_64
 #   ubuntu-latest  -> linux_x86_64
+#
+# Speed notes:
+#   - prepare emits an explicit include-matrix of (provider, os, platform)
+#     triples, pre-filtered against state/provider-artifacts.json so artifacts
+#     already on the server are never re-compiled.  An explicit `providers`
+#     input bypasses the filter (escape hatch for force-republish).
+#   - each publish job checks out ONLY its own provider submodule, shallow.
+#   - pip and Nuitka caches keep repeat builds fast.
+#   - finalize records every published/409'd (provider, version, platform)
+#     back into state/provider-artifacts.json on this repo.
 
 on:
   workflow_dispatch:
@@ -38,13 +48,17 @@ jobs:
         with:
           repository: StitchWB/Stitch-Account-Manager
           token: ${{ secrets.MONOREPO_READ_TOKEN }}
-          # Provider manifests live inside submodules — needed for the scan.
-          submodules: recursive
+          submodules: false
+
+      # Manifests live inside provider submodules — fetch only those, shallow.
+      - name: Fetch provider submodules
+        run: git submodule update --init --depth 1 -- python/autoreg/providers
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Install plugin tools
         run: pip install -e python/
@@ -58,9 +72,11 @@ jobs:
         id: scan
         shell: python
         run: |
+          import json
           import os
           import subprocess
           import sys
+          import urllib.request
 
           proc = subprocess.run(
               [sys.executable, "-m", "stitch_plugin_tools", "publishable-providers"],
@@ -71,11 +87,12 @@ jobs:
               print(proc.stdout)
               print(proc.stderr)
               sys.exit(1)
-          matrix = proc.stdout.strip()
-          import json
-          ids = json.loads(matrix).get("provider", [])
+          ids = json.loads(proc.stdout.strip()).get("provider", [])
+
           # Optional providers input limits the run (cheap single-provider
-          # re-dispatch for debugging).  Unknown ids fail loudly.
+          # re-dispatch for debugging) and bypasses the already-published
+          # filter so a force republish stays possible.  Unknown ids fail
+          # loudly.
           only = [p.strip() for p in "${{ github.event.inputs.providers }}".split(",") if p.strip()]
           if only:
               unknown = [p for p in only if p not in ids]
@@ -83,7 +100,7 @@ jobs:
                   print(f"FATAL: unknown/non-publishable provider ids: {unknown}")
                   sys.exit(1)
               ids = [p for p in ids if p in only]
-              matrix = json.dumps({"provider": ids})
+
           # Empty matrix means the scan found nothing — broken submodule
           # checkout or every channel turned off.  Failing loudly here keeps
           # this pipeline from silently publishing zero artifacts the way the
@@ -91,7 +108,47 @@ jobs:
           if not only and len(ids) < 20:
               print(f"FATAL: only {len(ids)} publishable providers (expected ~34)")
               sys.exit(1)
-          print(f"provider matrix: {matrix}")
+
+          # Skip artifacts already on the server for this version: the state
+          # file is written back by the finalize job after each successful
+          # publish (or 409).  Artifacts are immutable per
+          # (provider, version, platform), so recompiling them is pure waste.
+          version = "${{ github.event.inputs.version }}".strip()
+          state_url = (
+              "https://raw.githubusercontent.com/StitchWB/stitch-ci/"
+              "main/state/provider-artifacts.json"
+          )
+          try:
+              with urllib.request.urlopen(state_url, timeout=15) as resp:
+                  state = json.load(resp)
+          except Exception as exc:
+              print(f"state fetch failed ({exc}); assuming empty state")
+              state = {"artifacts": []}
+          published = {
+              (a.get("provider"), a.get("platform"))
+              for a in state.get("artifacts", [])
+              if a.get("version") == version
+          }
+
+          platforms = [
+              ("windows-latest", "win_x86_64"),
+              ("ubuntu-latest", "linux_x86_64"),
+          ]
+          include = []
+          skipped = []
+          for pid in ids:
+              for os_name, tag in platforms:
+                  if not only and (pid, tag) in published:
+                      skipped.append(f"{pid} [{tag}]")
+                      continue
+                  include.append({"provider": pid, "os": os_name, "platform": tag})
+
+          if skipped:
+              print(f"already published, skipping {len(skipped)}: {skipped}")
+          if not include:
+              print("nothing to publish — all artifacts already on server")
+          matrix = json.dumps({"include": include})
+          print(f"publish matrix ({len(include)} jobs): {matrix}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"matrix={matrix}\n")
 
@@ -100,28 +157,25 @@ jobs:
     name: Compile+publish ${{ matrix.provider }} (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
-      matrix:
-        provider: ${{ fromJSON(needs.prepare.outputs.matrix).provider }}
-        os: [windows-latest, ubuntu-latest]
-        include:
-          - os: windows-latest
-            platform: win_x86_64
-          - os: ubuntu-latest
-            platform: linux_x86_64
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
       fail-fast: false
     steps:
       - uses: actions/checkout@v4
         with:
           repository: StitchWB/Stitch-Account-Manager
-          # Providers are git submodules; without recursive checkout their
-          # dirs are empty and pack_provider() fails.
           token: ${{ secrets.MONOREPO_READ_TOKEN }}
-          submodules: recursive
+          # Submodules checked out selectively below — each job needs only
+          # its own provider, so a recursive clone of ~57 repos is waste.
+          submodules: false
+
+      - name: Fetch this provider's submodule (shallow)
+        run: git submodule update --init --depth 1 -- "python/autoreg/providers/${{ matrix.provider }}"
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       # Nuitka needs a C backend compiler.  gcc is preinstalled on ubuntu;
       # on windows activate the preinstalled MSVC toolchain (x64).
@@ -133,6 +187,24 @@ jobs:
         run: |
           pip install -e python/
           pip install httpx nuitka
+
+      # Nuitka caches its compiled-object dir keyed per source file, so a
+      # stale cache still saves real compile time on repeat builds.
+      - name: Nuitka cache (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/Nuitka
+          key: nuitka-${{ matrix.provider }}-linux-${{ hashFiles('python/autoreg/providers/*/plugin.json') }}
+          restore-keys: nuitka-${{ matrix.provider }}-linux-
+
+      - name: Nuitka cache (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Nuitka
+          key: nuitka-${{ matrix.provider }}-windows-${{ hashFiles('python/autoreg/providers/*/plugin.json') }}
+          restore-keys: nuitka-${{ matrix.provider }}-windows-
 
       - name: Leak check (grep-blocker)
         run: python scripts/check_export_leaks.py
@@ -184,10 +256,23 @@ jobs:
           from stitch_plugin_tools.publish import publish_package
 
           async def main():
+              import json
               provider_id = os.environ["PROVIDER_ID"]
               platform = os.environ["PLATFORM_TAG"]
               base = Path(tempfile.gettempdir()) / f"{provider_id}-provider"
               key = signing_key.encode()
+              marker_path = Path(os.environ["RUNNER_TEMP"]) / "published.json"
+
+              def mark_published():
+                  # The marker lets finalize record this artifact without a
+                  # fragile "which jobs passed" enumeration.  Written only on
+                  # paths where the artifact is confirmed on the server.
+                  marker = {
+                      "provider": provider_id,
+                      "version": os.environ["PACK_VERSION"],
+                      "platform": platform,
+                  }
+                  marker_path.write_text(json.dumps(marker))
 
               # Sign the compiled package (updates plugin.json signature in place).
               sig = crypto.sign_package(base, key)
@@ -221,7 +306,86 @@ jobs:
                       f"{os.environ['PACK_VERSION']} already published; "
                       "server artifacts are immutable, keeping the existing one"
                   )
+                  mark_published()
                   return
+              mark_published()
               print(f"Published {provider_id} [{platform}]: {result}")
 
           asyncio.run(main())
+
+      - name: Upload marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-${{ matrix.provider }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/published.json
+          retention-days: 1
+          # No marker = nothing reached the server (e.g. secrets absent) —
+          # a warning, not an error.
+          if-no-files-found: warn
+
+  finalize:
+    name: Record published artifacts
+    needs: [prepare, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download publish markers
+        uses: actions/download-artifact@v4
+        # Zero markers is a valid outcome (empty matrix, all skipped, or
+        # secrets missing) — don't fail the bookkeeping job on it.
+        continue-on-error: true
+        with:
+          pattern: published-*
+          path: markers
+          # Keep per-artifact subdirs — every marker file is named
+          # published.json and would collide when flattened.
+          merge-multiple: false
+
+      - name: Merge markers into state
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+
+          state_path = Path("state/provider-artifacts.json")
+          if state_path.is_file():
+              state = json.loads(state_path.read_text(encoding="utf-8"))
+          else:
+              state = {"artifacts": []}
+          have = {
+              (a["provider"], a["version"], a["platform"])
+              for a in state["artifacts"]
+          }
+          added = 0
+          markers = Path("markers")
+          if markers.is_dir():
+              for f in sorted(markers.glob("*/published.json")):
+                  m = json.loads(f.read_text(encoding="utf-8"))
+                  key = (m["provider"], m["version"], m["platform"])
+                  if key not in have:
+                      state["artifacts"].append(m)
+                      have.add(key)
+                      added += 1
+          if added:
+              state_path.parent.mkdir(parents=True, exist_ok=True)
+              state_path.write_text(
+                  json.dumps(state, indent=2) + "\n", encoding="utf-8"
+              )
+          print(f"state: +{added} artifacts, total {len(state['artifacts'])}")
+          with open(os.environ["GITHUB_ENV"], "a") as fh:
+              fh.write(f"STATE_CHANGED={'1' if added else '0'}\n")
+
+      - name: Commit publish state
+        if: env.STATE_CHANGED == '1'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/provider-artifacts.json
+          git commit -m "state: record published provider artifacts"
+          git pull --rebase
+          git push
