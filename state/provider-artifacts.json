@@ -1,0 +1,14 @@
+{
+  "artifacts": [
+    {
+      "provider": "deepai",
+      "version": "0.1.0",
+      "platform": "linux_x86_64"
+    },
+    {
+      "provider": "deepai",
+      "version": "0.1.0",
+      "platform": "win_x86_64"
+    }
+  ]
+}
