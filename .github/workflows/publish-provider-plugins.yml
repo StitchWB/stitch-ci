@@ -52,7 +52,12 @@ jobs:
 
       # Manifests live inside provider submodules — fetch only those, shallow.
       - name: Fetch provider submodules
-        run: git submodule update --init --depth 1 -- python/autoreg/providers
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.MONOREPO_READ_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
+          git submodule update --init --depth 1 -- python/autoreg/providers
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -169,7 +174,12 @@ jobs:
           submodules: false
 
       - name: Fetch this provider's submodule (shallow)
-        run: git submodule update --init --depth 1 -- "python/autoreg/providers/${{ matrix.provider }}"
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.MONOREPO_READ_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
+          git submodule update --init --depth 1 -- "python/autoreg/providers/${{ matrix.provider }}"
 
       - name: Setup Python
         uses: actions/setup-python@v5
