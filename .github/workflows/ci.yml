@@ -332,6 +332,91 @@ jobs:
             -d "{\"state\":\"$STATE\",\"context\":\"stitch-ci/frontend\",\"target_url\":\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}" \
             "https://api.github.com/repos/StitchWB/Stitch-Account-Manager/statuses/${{ steps.mono_sha.outputs.sha }}" || true
 
+  fresh-clone:
+    name: "Fresh clone bootstrap: StitchWB/Stitch-Account-Manager"
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Selection gate
+        id: gate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.repo }}" = "all" ] || [ "${{ github.event.inputs.repo }}" = "StitchWB/Stitch-Account-Manager" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout monorepo (read-only)
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: StitchWB/Stitch-Account-Manager
+          token: ${{ secrets.MONOREPO_READ_TOKEN }}
+          submodules: recursive
+          ref: ${{ github.event.inputs.ref }}
+
+      - name: Resolve tested sha
+        if: steps.gate.outputs.run == 'true'
+        id: mono_sha
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Report pending status
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.MONOREPO_READ_TOKEN }}
+        run: |
+          curl -sf -X POST \
+            -H "Authorization: Bearer $READ_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d '{"state":"pending","context":"stitch-ci/fresh-clone","target_url":"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}' \
+            "https://api.github.com/repos/StitchWB/Stitch-Account-Manager/statuses/${{ steps.mono_sha.outputs.sha }}" || true
+
+      - name: Setup Python
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Run documented bootstrap
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: python scripts/bootstrap.py
+
+      - name: Run machine doctor
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: python scripts/bootstrap.py --check
+
+      - name: Smoke a hermetic backend test
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: .venv/Scripts/python.exe -m pytest python/tests/test_startup_command_registry.py -q -p no:cacheprovider
+
+      - name: Report final status
+        if: always() && steps.gate.outputs.run == 'true'
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.MONOREPO_READ_TOKEN }}
+          JOB_STATE: ${{ job.status }}
+        run: |
+          STATE=success
+          [ "$JOB_STATE" = "success" ] || STATE=failure
+          curl -sf -X POST \
+            -H "Authorization: Bearer $READ_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d "{\"state\":\"$STATE\",\"context\":\"stitch-ci/fresh-clone\",\"target_url\":\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}" \
+            "https://api.github.com/repos/StitchWB/Stitch-Account-Manager/statuses/${{ steps.mono_sha.outputs.sha }}" || true
+
   guard-mirrors:
     # plugins-src/ is a mirror of the public stitch-* plugin repos, regenerated
     # by sync-service-plugins.yml (branches sync/*).  Direct commits there are

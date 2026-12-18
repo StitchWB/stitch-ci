@@ -11,7 +11,7 @@ hub SHAs (visible in hub PR Checks and `gh pr checks`).
 | Workflow | Trigger | What it does |
 |---|---|---|
 | `poll.yml` | cron `*/10` + manual | Orchestrator: polls hub HEAD, tags and open PRs; dispatches the workflows below whose path filters match the change set; records state in `state/monorepo.json`. GitHub throttles cron on this org to ~4-5h in practice — use the manual button when a push must be verified now. |
-| `ci.yml` | poll dispatch + nightly cron + manual | Runs each repo's `.ci.yml` contract (python tests, gates) + frontend checks; posts `stitch-ci/python` and `stitch-ci/frontend` statuses. With `pr_base` input also runs the `guard-mirrors` job (`stitch-ci/guard-mirrors` status). |
+| `ci.yml` | poll dispatch + nightly cron + manual | Runs each repo's `.ci.yml` contract (python tests, gates) + frontend checks; posts `stitch-ci/python` and `stitch-ci/frontend` statuses. Also runs the hub `fresh-clone` job (Windows recursive checkout → `bootstrap.py` → machine doctor → one hermetic backend test). With `pr_base` input also runs the `guard-mirrors` job (`stitch-ci/guard-mirrors` status). |
 | `build-smoke.yml` | poll dispatch on build-relevant paths + manual | Nuitka + PyInstaller desktop build verification (Windows runner). |
 | `export-services.yml` | poll dispatch on server/bot paths + manual | Standalone service export checks. |
 | `publish-service-plugins.yml` | poll dispatch on `plugins-src/` + manual | Service plugin publishing. |
